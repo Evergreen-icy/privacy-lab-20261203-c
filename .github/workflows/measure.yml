@@ -1,0 +1,57 @@
+name: Controlled privacy measurement
+on:
+  push:
+    paths: ['.github/workflows/measure.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  id-token: write
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.4
+      - name: Measure 40 real keyless signing events
+        env:
+          COSIGN_YES: 'true'
+        run: |
+          mkdir -p evidence
+          cosign version > evidence/cosign-version.txt
+          python3 - <<'PY'
+          import os,json,time,subprocess,hashlib,csv,io,zipfile
+          from pathlib import Path
+          from datetime import datetime,timezone
+          out=Path('evidence'); rows=[]
+          def now(): return datetime.now(timezone.utc).isoformat()
+          for i in range(40):
+              stem=out/f'event-{i:03d}'
+              started=now(); blob=io.BytesIO()
+              with zipfile.ZipFile(blob,'w') as z:
+                  z.writestr(zipfile.ZipInfo('payload.txt',(2020,1,1,0,0,0)),f'controlled-family-{i%8}')
+              data=blob.getvalue(); payload=stem.with_suffix('.zip'); payload.write_bytes(data)
+              built=now(); bundle=stem.with_suffix('.bundle.json')
+              p=subprocess.run(['cosign','sign-blob','--yes','--bundle',str(bundle),str(payload)],capture_output=True,text=True)
+              finished=now(); stem.with_suffix('.sign.log').write_text(p.stdout+'\n'+p.stderr)
+              verified=False
+              if p.returncode==0:
+                  v=subprocess.run(['cosign','verify-blob','--bundle',str(bundle),'--certificate-identity',os.environ['GITHUB_WORKFLOW_REF'],'--certificate-oidc-issuer','https://token.actions.githubusercontent.com',str(payload)],capture_output=True,text=True)
+                  stem.with_suffix('.verify.log').write_text(v.stdout+'\n'+v.stderr); verified=v.returncode==0
+              row=dict(event=i,repository=os.environ['GITHUB_REPOSITORY'],run_id=os.environ['GITHUB_RUN_ID'],run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],trigger=os.environ['GITHUB_EVENT_NAME'],family=i%8,started_utc=started,built_utc=built,sign_finished_utc=finished,sha256=hashlib.sha256(data).hexdigest(),sign_exit=p.returncode,verified=verified,split='calibration' if i<20 else 'test')
+              rows.append(row)
+              with (out/'events.csv').open('w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(row));w.writeheader();w.writerows(rows)
+              print(json.dumps(row),flush=True)
+              time.sleep(1 if i%3 else 3)
+          (out/'context.json').write_text(json.dumps({k:os.environ.get(k) for k in ['GITHUB_REPOSITORY','GITHUB_REPOSITORY_ID','GITHUB_REPOSITORY_OWNER_ID','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','GITHUB_WORKFLOW_REF','GITHUB_SHA','GITHUB_EVENT_NAME']},indent=2))
+          PY
+      - name: Publish controlled experiment evidence
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf evidence-${{ github.run_id }}.tar.gz evidence
+          gh release create evidence-${{ github.run_id }} evidence-${{ github.run_id }}.tar.gz --title 'Controlled signing measurements' --notes 'Real GitHub Actions keyless signatures on generated test payloads. One owner; no multi-account anonymity claim.'
