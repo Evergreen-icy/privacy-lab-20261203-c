@@ -38,7 +38,7 @@ jobs:
               finished=now(); stem.with_suffix('.sign.log').write_text(p.stdout+'\n'+p.stderr)
               verified=False
               if p.returncode==0:
-                  v=subprocess.run(['cosign','verify-blob','--bundle',str(bundle),'--certificate-identity',os.environ['GITHUB_WORKFLOW_REF'],'--certificate-oidc-issuer','https://token.actions.githubusercontent.com',str(payload)],capture_output=True,text=True)
+                  v=subprocess.run(['cosign','verify-blob','--bundle',str(bundle),'--certificate-identity','https://github.com/'+os.environ['GITHUB_WORKFLOW_REF'],'--certificate-oidc-issuer','https://token.actions.githubusercontent.com',str(payload)],capture_output=True,text=True)
                   stem.with_suffix('.verify.log').write_text(v.stdout+'\n'+v.stderr); verified=v.returncode==0
               row=dict(event=i,repository=os.environ['GITHUB_REPOSITORY'],run_id=os.environ['GITHUB_RUN_ID'],run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],trigger=os.environ['GITHUB_EVENT_NAME'],family=i%8,started_utc=started,built_utc=built,sign_finished_utc=finished,sha256=hashlib.sha256(data).hexdigest(),sign_exit=p.returncode,verified=verified,split='calibration' if i<20 else 'test')
               rows.append(row)
@@ -47,6 +47,7 @@ jobs:
               print(json.dumps(row),flush=True)
               time.sleep(1 if i%3 else 3)
           (out/'context.json').write_text(json.dumps({k:os.environ.get(k) for k in ['GITHUB_REPOSITORY','GITHUB_REPOSITORY_ID','GITHUB_REPOSITORY_OWNER_ID','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','GITHUB_WORKFLOW_REF','GITHUB_SHA','GITHUB_EVENT_NAME']},indent=2))
+          if not all(r['sign_exit']==0 and r['verified'] for r in rows): raise SystemExit('Signature policy verification failed')
           PY
       - name: Publish controlled experiment evidence
         if: always()
