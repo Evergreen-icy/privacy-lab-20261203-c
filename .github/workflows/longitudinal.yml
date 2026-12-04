@@ -1,0 +1,103 @@
+name: Bounded longitudinal privacy collection
+on:
+  push:
+    paths: ['.github/workflows/longitudinal.yml']
+  workflow_dispatch:
+  schedule:
+    - cron: '30 1 * * *'
+concurrency:
+  group: bounded-longitudinal-collection
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    outputs:
+      collect: ${{ steps.check.outputs.collect }}
+    steps:
+      - id: check
+        name: Enforce date range and one attempt per UTC date
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          today=$(date -u +%F)
+          if [[ "$today" > "2026-12-24" ]]; then
+            gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/longitudinal.yml/disable"
+            echo 'collect=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$today" < "2026-12-04" || "$GITHUB_RUN_ATTEMPT" != "1" ]]; then
+            echo 'collect=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/longitudinal.yml/runs?per_page=100" > "$RUNNER_TEMP/longitudinal-runs.json"
+          export COLLECTION_TODAY="$today"
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          runs=json.loads((Path(os.environ['RUNNER_TEMP'])/'longitudinal-runs.json').read_text())['workflow_runs']
+          prior=any(str(r['id'])!=os.environ['GITHUB_RUN_ID'] and r['created_at'].startswith(os.environ['COLLECTION_TODAY']) for r in runs)
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:out.write('collect='+str(not prior).lower()+'\n')
+          PY
+  collect:
+    needs: gate
+    if: needs.gate.outputs.collect == 'true'
+    permissions:
+      contents: write
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.4
+      - name: Measure 40 real keyless signing events
+        env:
+          COSIGN_YES: 'true'
+        run: |
+          mkdir -p evidence
+          cosign version > evidence/cosign-version.txt
+          python3 - <<'PY'
+          import os,json,time,subprocess,hashlib,csv,io,zipfile
+          from pathlib import Path
+          from datetime import datetime,timezone
+          out=Path('evidence'); rows=[]
+          def now(): return datetime.now(timezone.utc).isoformat()
+          for i in range(40):
+              if not '2026-12-04' <= datetime.now(timezone.utc).date().isoformat() <= '2026-12-24':
+                  raise SystemExit('Collection date window closed; no new signing request')
+              stem=out/f'event-{i:03d}'
+              started=now(); blob=io.BytesIO()
+              with zipfile.ZipFile(blob,'w') as z:
+                  z.writestr(zipfile.ZipInfo('payload.txt',(2020,1,1,0,0,0)),f'controlled-family-{i%8}')
+              data=blob.getvalue(); payload=stem.with_suffix('.zip'); payload.write_bytes(data)
+              built=now(); bundle=stem.with_suffix('.bundle.json')
+              p=subprocess.run(['cosign','sign-blob','--yes','--bundle',str(bundle),str(payload)],capture_output=True,text=True)
+              finished=now(); stem.with_suffix('.sign.log').write_text(p.stdout+'\n'+p.stderr)
+              verified=False
+              if p.returncode==0:
+                  v=subprocess.run(['cosign','verify-blob','--bundle',str(bundle),'--certificate-identity','https://github.com/'+os.environ['GITHUB_WORKFLOW_REF'],'--certificate-oidc-issuer','https://token.actions.githubusercontent.com',str(payload)],capture_output=True,text=True)
+                  stem.with_suffix('.verify.log').write_text(v.stdout+'\n'+v.stderr); verified=v.returncode==0
+              row=dict(event=i,repository=os.environ['GITHUB_REPOSITORY'],run_id=os.environ['GITHUB_RUN_ID'],run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],trigger=os.environ['GITHUB_EVENT_NAME'],family=i%8,started_utc=started,built_utc=built,sign_finished_utc=finished,sha256=hashlib.sha256(data).hexdigest(),sign_exit=p.returncode,verified=verified,split='unassigned')
+              rows.append(row)
+              with (out/'events.csv').open('w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(row));w.writeheader();w.writerows(rows)
+              print(json.dumps(row),flush=True)
+              time.sleep(1 if i%3 else 3)
+          (out/'context.json').write_text(json.dumps({k:os.environ.get(k) for k in ['GITHUB_REPOSITORY','GITHUB_REPOSITORY_ID','GITHUB_REPOSITORY_OWNER_ID','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','GITHUB_WORKFLOW_REF','GITHUB_SHA','GITHUB_EVENT_NAME']},indent=2))
+          if not all(r['sign_exit']==0 and r['verified'] for r in rows): raise SystemExit('Signature policy verification failed')
+          PY
+      - name: Publish controlled experiment evidence
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf evidence-${{ github.run_id }}.tar.gz evidence
+          gh release create evidence-${{ github.run_id }} evidence-${{ github.run_id }}.tar.gz --title 'Controlled signing measurements' --notes 'Real GitHub Actions keyless signatures on generated test payloads. One owner; no multi-account anonymity claim.'
